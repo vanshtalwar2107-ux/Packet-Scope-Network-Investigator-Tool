@@ -19,6 +19,13 @@ $argsList = @(
     "--hidden-import", "packetscope_ui"
 )
 
+if (Test-Path "assets\packetscope.ico") {
+    $argsList += @("--icon", "assets\packetscope.ico")
+}
+if (Test-Path "assets") {
+    $argsList += @("--add-data", "assets;assets")
+}
+
 if (Test-Path "examples\sample.pcap") {
     $argsList += @("--add-data", "examples\sample.pcap;examples")
 }

@@ -23,7 +23,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Optional
 
-# Enable Windows High-DPI scaling for razor-sharp rendering
+# Enable Windows High-DPI scaling and distinct taskbar AppUserModelID
 if sys.platform == "win32":
     try:
         import ctypes
@@ -33,6 +33,11 @@ if sys.platform == "win32":
             ctypes.windll.user32.SetProcessDPIAware()
         except Exception:
             pass
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PacketScope.NetworkInvestigation.2")
+    except Exception:
+        pass
 
 from packetscope_core import (
     Packet, decode_packet, filter_packets,
@@ -218,6 +223,26 @@ def _set_windows_titlebar_mode(window: tk.Misc, dark: bool) -> None:
                 break
     except Exception:
         pass
+
+
+def find_asset(filename: str) -> Optional[str]:
+    """Locate a bundled icon/asset file in PyInstaller _MEIPASS, exe folder, or workspace."""
+    candidates = []
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        candidates.append(Path(sys._MEIPASS) / "assets" / filename)
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).parent / "assets" / filename)
+    here = Path(__file__).resolve().parent
+    candidates.extend([
+        here / "assets" / filename,
+        here / filename,
+        Path.cwd() / "assets" / filename,
+        Path.cwd() / filename,
+    ])
+    for c in candidates:
+        if c.is_file():
+            return str(c)
+    return None
 
 
 def find_sample_pcap() -> Optional[str]:
@@ -434,6 +459,9 @@ class PacketScopeApp:
         self.root.geometry(f"{win_w}x{win_h}+{x}+{y}")
         self.root.minsize(1060, 660)
         self.root.configure(bg=self.C["BG"])
+        self._app_icon_img: Optional[tk.PhotoImage] = None
+        self._sidebar_icon_img: Optional[tk.PhotoImage] = None
+        self._apply_window_icon(self.root)
         _set_windows_titlebar_mode(self.root, self.theme_name == "dark")
 
         self.mono_font = MONO_FONT
@@ -469,6 +497,8 @@ class PacketScopeApp:
         self.live_thread: Optional[threading.Thread] = None
         self.is_live = False
         self.live_start_time = 0.0
+        self.live_duration_limit: Optional[float] = None
+        self.capture_dur_var = tk.StringVar(value="∞")
         self.live_queue: queue.Queue[Packet] = queue.Queue(maxsize=20000)
         self.live_interfaces_cache: list[tuple[str, str]] = []
         self.live_iface_options: list[str] = []
@@ -714,13 +744,44 @@ class PacketScopeApp:
 
         self._switch_page("packets")
 
+    def _apply_window_icon(self, window: tk.Misc):
+        """Set custom PacketScope taskbar & titlebar logo on a Tk/Toplevel window."""
+        ico = find_asset("packetscope.ico")
+        if ico:
+            try:
+                window.iconbitmap(ico)
+            except Exception:
+                pass
+        if self._app_icon_img is None:
+            png = find_asset("packetscope.png")
+            if png:
+                try:
+                    self._app_icon_img = tk.PhotoImage(file=png)
+                except Exception:
+                    self._app_icon_img = None
+        if self._app_icon_img is not None:
+            try:
+                window.iconphoto(True, self._app_icon_img)
+            except Exception:
+                pass
+
     def _draw_logo(self, canvas: tk.Canvas):
         C = self.C
         canvas.delete("all")
-        canvas.create_rectangle(2, 2, 32, 32, fill=C["PRIMARY"], outline=C["PRIMARY"])
+        png = find_asset("packetscope.png")
+        if png:
+            try:
+                if self._sidebar_icon_img is None:
+                    raw_img = tk.PhotoImage(file=png)
+                    self._sidebar_icon_img = raw_img.subsample(2, 2)  # 64px -> crisp 32px
+                canvas.create_image(17, 17, image=self._sidebar_icon_img, anchor="center")
+                return
+            except Exception:
+                pass
+        canvas.create_oval(2, 2, 32, 32, fill=C["CARD_BG"], outline=C["TEAL"], width=1.5)
         pts = [6, 18, 10, 18, 13, 9, 17, 25, 20, 13, 23, 18, 28, 18]
-        canvas.create_line(*pts, fill=C["PRIMARY_FG"], width=2, capstyle="round", joinstyle="round")
-        canvas.create_oval(24, 5, 29, 10, fill=C["EMERALD"], outline="")
+        canvas.create_line(*pts, fill=C["EMERALD"], width=2, capstyle="round", joinstyle="round")
+        canvas.create_oval(23, 5, 29, 11, fill=C["EMERALD"], outline="")
 
     def _build_sidebar(self, parent):
         C = self.C
@@ -869,6 +930,16 @@ class PacketScopeApp:
         actions = tk.Frame(bar, bg=C["PANEL_BG"])
         actions.grid(row=0, column=3, sticky="e")
 
+        tk.Label(actions, text="FOR", font=(UI_FONT, 7, "bold"),
+                 fg=C["TEXT_DIM"], bg=C["PANEL_BG"]).pack(side="left", padx=(0, 5))
+        self.dur_combo = ttk.Combobox(
+            actions, textvariable=self.capture_dur_var,
+            values=("∞", "5s", "10s", "15s", "30s", "60s"),
+            width=6, font=(UI_FONT, 9),
+        )
+        self.dur_combo.pack(side="left", padx=(0, 8))
+        self.dur_combo.bind("<<ComboboxSelected>>", lambda e: self.dur_combo.selection_clear())
+
         self.live_btn = self._mk_button(actions, "▶  Start Live", self._toggle_live_capture,
                                         kind="primary", padx=14, pady=5)
         self.live_btn.pack(side="left", padx=(0, 6))
@@ -994,7 +1065,9 @@ class PacketScopeApp:
         row.pack(fill="x", pady=2)
         tk.Label(row, text=label, width=12, anchor="w", font=(UI_FONT, 8),
                  fg=C["TEXT_MUTED"], bg=C["CARD_BG"]).pack(side="left")
-        self._mk_entry(row, var, width=width).pack(side="left", fill="x", expand=True, ipady=3)
+        ent = self._mk_entry(row, var, width=width)
+        ent.pack(side="left", fill="x", expand=True, ipady=3)
+        ent.bind("<Return>", lambda e: self._apply_all_filters())
         return row
 
     def _build_advanced_filter_drawer(self, parent):
@@ -1005,12 +1078,14 @@ class PacketScopeApp:
         for col in range(4):
             cards.grid_columnconfigure(col, weight=1, uniform="drawer")
 
-        c1, b1 = self._card(cards, "ADDRESSES & TIME", "CIDR / ISO UTC", C["TEAL"])
+        c1, b1 = self._card(cards, "ADDRESSES & TIME", "CIDR · sec · HH:MM:SS · ISO", C["TEAL"])
         self._field_row(b1, "Source IP", self.filt_src_ip)
         self._field_row(b1, "Dest IP", self.filt_dst_ip)
         self._field_row(b1, "Either host", self.filt_endpoint)
-        self._field_row(b1, "Start UTC", self.filt_start)
-        self._field_row(b1, "End UTC", self.filt_end)
+        self._field_row(b1, "Start time", self.filt_start)
+        self._field_row(b1, "End time", self.filt_end)
+        tk.Label(b1, text="Time: 1 & 3 (sec from start), 10:15:00, or ISO UTC",
+                 font=(UI_FONT, 7), fg=C["TEXT_DIM"], bg=C["CARD_BG"], anchor="w").pack(fill="x", pady=(3, 0))
         c1.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
 
         c2, b2 = self._card(cards, "PORTS", "TCP / UDP", C["VIOLET"])
@@ -1021,9 +1096,13 @@ class PacketScopeApp:
         rng.pack(fill="x", pady=2)
         tk.Label(rng, text="Port range", width=12, anchor="w", font=(UI_FONT, 8),
                  fg=C["TEXT_MUTED"], bg=C["CARD_BG"]).pack(side="left")
-        self._mk_entry(rng, self.filt_port_range_from, width=6).pack(side="left", ipady=3)
+        pfrom_e = self._mk_entry(rng, self.filt_port_range_from, width=6)
+        pfrom_e.pack(side="left", ipady=3)
+        pfrom_e.bind("<Return>", lambda e: self._apply_all_filters())
         tk.Label(rng, text="–", fg=C["TEXT_DIM"], bg=C["CARD_BG"]).pack(side="left", padx=4)
-        self._mk_entry(rng, self.filt_port_range_to, width=6).pack(side="left", ipady=3)
+        pto_e = self._mk_entry(rng, self.filt_port_range_to, width=6)
+        pto_e.pack(side="left", ipady=3)
+        pto_e.bind("<Return>", lambda e: self._apply_all_filters())
         c2.grid(row=0, column=1, sticky="nsew", padx=5)
 
         c3, b3 = self._card(cards, "PROTOCOLS & FLAGS", "Multi-select", C["EMERALD"])
@@ -1043,9 +1122,13 @@ class PacketScopeApp:
         srow.pack(fill="x", pady=2)
         tk.Label(srow, text="Wire bytes", width=12, anchor="w", font=(UI_FONT, 8),
                  fg=C["TEXT_MUTED"], bg=C["CARD_BG"]).pack(side="left")
-        self._mk_entry(srow, self.filt_min_size, width=6).pack(side="left", ipady=3)
+        smin_e = self._mk_entry(srow, self.filt_min_size, width=6)
+        smin_e.pack(side="left", ipady=3)
+        smin_e.bind("<Return>", lambda e: self._apply_all_filters())
         tk.Label(srow, text="–", fg=C["TEXT_DIM"], bg=C["CARD_BG"]).pack(side="left", padx=4)
-        self._mk_entry(srow, self.filt_max_size, width=6).pack(side="left", ipady=3)
+        smax_e = self._mk_entry(srow, self.filt_max_size, width=6)
+        smax_e.pack(side="left", ipady=3)
+        smax_e.bind("<Return>", lambda e: self._apply_all_filters())
         self._mk_check(b4, "Invert match (NOT)", self.filt_invert, font=(UI_FONT, 8, "bold")).pack(anchor="w", pady=(10, 4))
         self._mk_button(b4, "Apply Builder Filters", self._apply_all_filters, kind="primary",
                         padx=12, pady=5).pack(anchor="w", pady=(6, 0))
@@ -1517,6 +1600,45 @@ class PacketScopeApp:
     # FILTERING ENGINE
     # ════════════════════════════════════════════════════════════════════
 
+    def _resolve_filter_time(self, raw_value: str) -> Optional[float]:
+        """Parse capture-relative seconds (e.g. '1', '3.5s'), 'HH:MM:SS', Unix epoch, or ISO UTC."""
+        text = (raw_value or "").strip()
+        if not text:
+            return None
+
+        times = [p.timestamp for p in self.all_packets if p.timestamp is not None]
+        t_min = min(times) if times else None
+        t_max = max(times) if times else None
+
+        # 1. Relative offset in seconds from capture start (e.g. '1', '3', '5s', '+2.5s')
+        m_rel = re.fullmatch(r"(\+)?\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|seconds?)?", text, flags=re.IGNORECASE)
+        if m_rel:
+            has_plus, num_str, has_unit = m_rel.group(1), m_rel.group(2), m_rel.group(3)
+            val = float(num_str)
+            if t_min is not None and (has_plus or has_unit or (t_min >= 1_000_000_000 and val < 1_000_000_000)):
+                return t_min + val
+            if has_plus or has_unit:
+                return val
+
+        # 2. Clock time matching the table's 'Time (UTC)' column (e.g. '10:00:05' or '10:00:05.250')
+        m_clk = re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?Z?", text, flags=re.IGNORECASE)
+        if m_clk and t_min is not None:
+            hh, mm = int(m_clk.group(1)), int(m_clk.group(2))
+            ss = int(m_clk.group(3)) if m_clk.group(3) is not None else 0
+            frac = m_clk.group(4) or "0"
+            micro = int((frac + "000000")[:6])
+            if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+                raise ValueError(f"Invalid clock time {raw_value!r}.")
+            base_date = datetime.fromtimestamp(t_min, timezone.utc).date()
+            dt_val = datetime(base_date.year, base_date.month, base_date.day, hh, mm, ss, micro, tzinfo=timezone.utc)
+            ts = dt_val.timestamp()
+            if t_max is not None and ts < t_min - 43200 and (t_max - t_min) < 86400:
+                ts += 86400
+            return ts
+
+        # 3. Full ISO-8601 UTC or Unix epoch timestamp
+        return parse_time(text)
+
     def _apply_all_filters(self):
         if not self.all_packets:
             return
@@ -1530,10 +1652,13 @@ class PacketScopeApp:
         dest_filter = parsed["destination"] or (self.filt_dst_ip.get().strip() or None)
 
         try:
-            start = parse_time(self.filt_start.get() or None)
-            end = parse_time(self.filt_end.get() or None)
+            start = self._resolve_filter_time(self.filt_start.get())
+            end = self._resolve_filter_time(self.filt_end.get())
+            if start is not None and end is not None and start > end:
+                raise ValueError("Start time must be earlier than or equal to End time.")
         except ValueError as exc:
             self.bot_status.configure(text=f"Filter time error: {exc}")
+            self.filter_audit_lbl.configure(text=f"Time error: {exc}", fg=self.C["CRIMSON_TXT"])
             return
 
         matched, meta = filter_packets(
@@ -1680,7 +1805,13 @@ class PacketScopeApp:
 
         f_used = meta.get("filters", {})
         if f_used:
-            f_str = " · ".join(f"{k}={v}" for k, v in f_used.items())
+            parts = []
+            for k, v in f_used.items():
+                if k in ("start", "end") and isinstance(v, (int, float)):
+                    parts.append(f"{k}={_table_time(v)} UTC")
+                else:
+                    parts.append(f"{k}={v}")
+            f_str = " · ".join(parts)
             self.match_count_lbl.configure(
                 text=f"●  {cnt:,} of {total:,} packets ({pct:.1f}%) · {_human_bytes(tot_bytes)}",
                 fg=C["AMBER"],
@@ -2093,6 +2224,18 @@ class PacketScopeApp:
     # LIVE CAPTURE (STREAMS + RECORDS PCAPNG FOR WIRESHARK!)
     # ════════════════════════════════════════════════════════════════════
 
+    @staticmethod
+    def _parse_duration_text(raw: str) -> Optional[float]:
+        """Parse capture duration like '5', '5s', '30 sec', or '∞' -> float seconds or None."""
+        text = (raw or "").strip().lower()
+        if not text or text in ("∞", "inf", "unlimited", "none", "manual"):
+            return None
+        text = re.sub(r"\s*(?:sec|secs|seconds?|s)\s*$", "", text).strip()
+        val = float(text)
+        if val <= 0:
+            return None
+        return val
+
     def _toggle_live_capture(self):
         if self.is_live:
             self._stop_live_capture()
@@ -2101,7 +2244,12 @@ class PacketScopeApp:
             if not iface:
                 self._open_live_dialog()
                 return
-            self._start_live_capture(iface, bpf_filter=None, duration=None, promisc=False)
+            try:
+                dur = self._parse_duration_text(self.capture_dur_var.get())
+            except ValueError:
+                messagebox.showerror("Invalid Duration", f"Enter capture duration in seconds (e.g. 5 or 5s) or ∞ for manual stop.")
+                return
+            self._start_live_capture(iface, bpf_filter=None, duration=dur, promisc=False)
 
     def _open_live_dialog(self):
         C = self.C
@@ -2122,6 +2270,7 @@ class PacketScopeApp:
         dlg.configure(bg=C["BG"])
         dlg.transient(self.root)
         dlg.grab_set()
+        self._apply_window_icon(dlg)
         _set_windows_titlebar_mode(dlg, self.theme_name == "dark")
 
         header = tk.Frame(dlg, bg=C["PANEL_BG"], padx=20, pady=14)
@@ -2154,10 +2303,15 @@ class PacketScopeApp:
         tk.Label(r2, text="BPF optional · e.g. port 53", font=(UI_FONT, 7),
                  fg=C["TEXT_DIM"], bg=C["BG"]).pack(side="left", padx=8)
 
-        dur_var = tk.StringVar()
+        try:
+            cur_dur = self._parse_duration_text(self.capture_dur_var.get())
+            init_dur = f"{cur_dur:g}" if cur_dur is not None else ""
+        except ValueError:
+            init_dur = ""
+        dur_var = tk.StringVar(value=init_dur)
         r3 = row("Duration (sec)")
         self._mk_entry(r3, dur_var, width=10).pack(side="left", ipady=4)
-        tk.Label(r3, text="blank runs until stopped", font=(UI_FONT, 7),
+        tk.Label(r3, text="blank runs until stopped (e.g. 5 for 5 seconds)", font=(UI_FONT, 7),
                  fg=C["TEXT_DIM"], bg=C["BG"]).pack(side="left", padx=8)
 
         promisc_var = tk.BooleanVar(value=False)
@@ -2176,8 +2330,12 @@ class PacketScopeApp:
             if not num:
                 return
             bpf = bpf_var.get().strip() or None
-            dur_s = dur_var.get().strip()
-            dur = float(dur_s) if dur_s and dur_s.replace(".", "", 1).isdigit() else None
+            try:
+                dur = self._parse_duration_text(dur_var.get())
+            except ValueError:
+                messagebox.showerror("Invalid Duration", "Duration must be a positive number of seconds (e.g. 5) or blank.")
+                return
+            self.capture_dur_var.set(f"{dur:g}s" if dur is not None else "∞")
             self.selected_iface_label.set(selected)
             self.selected_iface_num.set(num)
             dlg.destroy()
@@ -2193,6 +2351,7 @@ class PacketScopeApp:
         self._switch_page("packets")
         self.is_live = True
         self.live_start_time = time.monotonic()
+        self.live_duration_limit = duration
         self.all_packets = []
         self.filtered_packets = []
         self.capture_path = f"Live TShark Stream (Adapter {iface_num})"
@@ -2216,7 +2375,8 @@ class PacketScopeApp:
         self.live_btn.configure(text="■  Stop Capture", bg=C["CRIMSON"], fg="#ffffff", activebackground=C["CRIMSON_HOV"])
         self.live_btn.bind("<Enter>", lambda e: self.live_btn.configure(bg=C["CRIMSON_HOV"]))
         self.live_btn.bind("<Leave>", lambda e: self.live_btn.configure(bg=C["CRIMSON"]))
-        self.bot_status.configure(text=f"Live streaming on adapter {iface_num} (recording PCAPNG for Wireshark)…")
+        dur_note = f" for {duration:g}s" if duration is not None else ""
+        self.bot_status.configure(text=f"Live streaming{dur_note} on adapter {iface_num} (recording PCAPNG for Wireshark)…")
 
         def runner():
             config_dir = tempfile.TemporaryDirectory(prefix="packetscope-tshark-")
@@ -2227,6 +2387,8 @@ class PacketScopeApp:
                 try:
                     dumpcap = find_dumpcap(tshark)
                     dc_cmd = [dumpcap, "-q", "-i", str(iface_num), "-w", self.live_saved_pcapng]
+                    if duration is not None:
+                        dc_cmd.extend(("-a", f"duration:{duration:g}"))
                     if not promisc:
                         dc_cmd.append("-p")
                     if bpf_filter:
@@ -2239,6 +2401,8 @@ class PacketScopeApp:
                     self.dumpcap_process = None
 
                 cmd = [tshark, "-n", "-l"]
+                if duration is not None:
+                    cmd.extend(("-a", f"duration:{duration:g}"))
                 if not promisc:
                     cmd.append("-p")
                 cmd.extend(("-i", str(iface_num), "-T", "fields", "-E", "separator=,", "-E", "quote=d", "-E", "occurrence=f"))
@@ -2296,15 +2460,26 @@ class PacketScopeApp:
                     vals, tag = self._packet_row_values(pkt, "LIVE")
                     self.pkt_tree.insert("", "end", iid=str(pkt.index), values=vals, tags=(tag,))
                 self.pkt_tree.see(str(batch[-1].index))
-                elapsed = time.monotonic() - self.live_start_time
-                tot_b = sum(p.wire_length for p in self.all_packets)
-                self.match_count_lbl.configure(
-                    text=f"●  Live · {len(self.all_packets):,} packets · {elapsed:.0f}s · {_human_bytes(tot_b)}",
-                    fg=self.C["CRIMSON"],
-                )
+
+            elapsed = time.monotonic() - self.live_start_time
+            tot_b = sum(p.wire_length for p in self.all_packets)
+            if self.live_duration_limit is not None:
+                rem = max(0.0, self.live_duration_limit - elapsed)
+                dur_txt = f"{elapsed:.1f}s / {self.live_duration_limit:g}s"
+                self.live_btn.configure(text=f"■  Stop ({rem:.1f}s)")
+            else:
+                dur_txt = f"{elapsed:.0f}s"
                 self.live_btn.configure(text=f"■  Stop ({len(self.all_packets):,})")
-                self.sb_file_lbl.configure(text="Live TShark Stream")
-                self.sb_meta_lbl.configure(text=f"{len(self.all_packets):,} pkts · {_human_bytes(tot_b)}")
+            self.match_count_lbl.configure(
+                text=f"●  Live · {len(self.all_packets):,} packets · {dur_txt} · {_human_bytes(tot_b)}",
+                fg=self.C["CRIMSON"],
+            )
+            self.sb_file_lbl.configure(text="Live TShark Stream")
+            self.sb_meta_lbl.configure(text=f"{len(self.all_packets):,} pkts · {_human_bytes(tot_b)}")
+
+            if self.live_duration_limit is not None and elapsed >= self.live_duration_limit:
+                self._stop_live_capture()
+
         self.root.after(50, self._poll_live_queue)
 
     def _stop_live_capture(self):
@@ -2312,6 +2487,7 @@ class PacketScopeApp:
             return
         C = self.C
         self.is_live = False
+        self.live_duration_limit = None
 
         for proc in (self.live_process, self.dumpcap_process):
             if proc:

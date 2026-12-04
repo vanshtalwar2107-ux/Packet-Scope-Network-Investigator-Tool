@@ -5,7 +5,7 @@ a = Analysis(
     ['packetscope.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[('assets', 'assets')],
     hiddenimports=['packetscope_gui', 'packetscope_core', 'packetscope_live', 'packetscope_integrations', 'packetscope_meta', 'packetscope_scapy', 'packetscope_ui'],
     hookspath=[],
     hooksconfig={},
@@ -35,4 +35,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=['assets/packetscope.ico'],
 )
